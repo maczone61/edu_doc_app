@@ -160,12 +160,12 @@ if "structured_data" in st.session_state:
     )
 
     st.subheader("3. Live Preview")
-        st.caption(
+    st.caption(
         f"Level: **{data.get('difficulty', 'Standard')}**  |  "
         f"Calculated Total Marks: **{compute_total_marks(data)}**"
     )
-
     with st.expander("Preview Questions & Answer Key", expanded=True):
+
         if mode == "workbook" and data.get("workbook_intro"):
             st.markdown(f"**Lesson Overview:** {data['workbook_intro']}")
         for sec in data.get("sections", []):
