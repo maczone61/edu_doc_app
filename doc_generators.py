@@ -172,11 +172,14 @@ def _format_header_lines(data: dict, mode: str, duration: str) -> tuple[str, str
         parts.append(data["institution"].strip())
     if (data.get("term_label") or "").strip():
         parts.append(data["term_label"].strip())
-    parts.append(f"Subject: {data.get('subject', '')}")
+        parts.append(f"Subject: {data.get('subject', '')}")
     parts.append(f"Grade: {data.get('grade', '')}")
+    if (data.get("difficulty") or "").strip():
+        parts.append(f"Level: {data['difficulty'].strip()}")
     if mode == "paper":
         parts.append(f"Time: {duration}")
         parts.append(f"Total Marks: {compute_total_marks(data)}")
+
 
     return heading, "  |  ".join(p for p in parts if p)
 
