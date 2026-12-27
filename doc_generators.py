@@ -46,6 +46,8 @@ WRITING_TASK_TYPES = [
     "Composition / Essay writing",
 ]
 
+_UNDERLINE_RE = re.compile(r"<u>(.*?)</u>", re.DOTALL | re.IGNORECASE)
+
 
 def parse_marks_list(raw: str, count: int, default: int = 12) -> list[int]:
     """Parse comma-separated marks like '10, 12, 13, 15' into a list of length `count`."""
@@ -96,6 +98,39 @@ def compute_total_marks(data: dict) -> int:
                 sub_marks = int(item.get("marks_per_sub", 1) or 1)
                 total += sub_count * sub_marks
     return total
+
+
+def _normalize_substitution_table(item: dict) -> dict | None:
+    """Return {'headers': [...], 'rows': [[...], ...]} if present or parsable from pipes."""
+    raw_tbl = item.get("substitution_table")
+    if isinstance(raw_tbl, dict):
+        headers = [str(h).strip() for h in (raw_tbl.get("headers") or []) if str(h).strip()]
+        rows = [
+            [str(c).strip() for c in r]
+            for r in (raw_tbl.get("rows") or [])
+            if isinstance(r, list) and any(str(c).strip() for c in r)
+        ]
+        if headers and rows:
+            col_count = len(headers)
+            norm_rows = [
+                (r + [""] * col_count)[:col_count] for r in rows
+            ]
+            return {"headers": headers, "rows": norm_rows}
+
+    # Fallback: detect pipe-delimited table lines inside `question`
+    q_lines = [ln.strip() for ln in str(item.get("question", "")).splitlines() if "|" in ln]
+    parsed_rows = []
+    for ln in q_lines:
+        cells = [c.strip() for c in ln.strip("|").split("|")]
+        if len(cells) >= 2 and not all(set(c) <= set("-: ") for c in cells):
+            parsed_rows.append(cells)
+    if len(parsed_rows) >= 2:
+        col_count = max(len(r) for r in parsed_rows)
+        headers = (parsed_rows[0] + [""] * col_count)[:col_count]
+        rows = [(r + [""] * col_count)[:col_count] for r in parsed_rows[1:]]
+        return {"headers": headers, "rows": rows}
+
+    return None
 
 
 def _call_gemini_json(client: genai.Client, prompt: str, temperature: float = 0.35) -> dict:
@@ -200,11 +235,12 @@ Schema:
   "items": [
     {{
       "number": {start_number},
-      "type": "grammar_exercise | mcq | fill_in_blank | short_answer | writing_task",
+      "type": "grammar_exercise | substitution_table | mcq | fill_in_blank | short_answer | writing_task",
       "sub_items": 10,
       "marks_per_sub": 1,
       "marks": 10,
-      "question": "Full prompt with sub-items numbered/labeled on separate lines (e.g., (1)..(10) or (a)..(e)); for substitution tables format with | separators",
+      "question": "Full prompt with sub-items numbered/labeled on separate lines (e.g., (1)..(10) or (a)..(e))",
+      "substitution_table": null,
       "options": [],
       "answer": "Answers matching every sub-item in order",
       "explanation": "Concise marking note or grammar rule"
@@ -212,11 +248,12 @@ Schema:
   ]
 }}
 
-Rules:
+Formatting Rules:
 - Generate EXACTLY {expected_count} items in `items`.
 - Match `sub_items`, `marks_per_sub`, and `marks = sub_items * marks_per_sub` to the spec above.
-- Follow any per-question client instruction (clues, word limits, transformations, tone, or format) strictly.
-- Use clear British/international classroom English.
+- For UNDERLINED words/phrases (e.g., parts of speech, modifiers, error correction, tag-question targets), ALWAYS wrap ONLY the target words in `<u>like this</u>` inside `question` and `answer` (never use markdown asterisks for underlining).
+- For SUBSTITUTION TABLE questions, set `"type": "substitution_table"` and populate `"substitution_table": {{"headers": ["A", "B", "C"], "rows": [["...", "...", "..."]]}}` with enough rows/columns to form the required sentences, and keep `question` as the short instruction (do NOT put pipe tables inside `question`).
+- Follow any per-question client instruction strictly. Use clear British/international classroom English.
 
 Source Content:
 {source_block}
@@ -259,11 +296,7 @@ def generate_structured_content(
     progress_callback=None,
     existing_sections: dict[int, dict] | None = None,
 ) -> dict:
-    """
-    Generate either:
-    - Batched multi-section exam paper (when `section_specs` is provided), supporting resume/retry per section index.
-    - Single-call document (MCQ Generator / Grammar Worksheet / Workbook).
-    """
+    """Generate batched multi-section exam paper (with resume/retry) or single-call doc."""
     if section_specs:
         existing = existing_sections or {}
         merged_sections: list[dict] = []
@@ -336,7 +369,8 @@ Metadata:
 - Target number of questions/exercises: {num_questions}
 - Custom Instructions from Client: {extra_notes}
 
-Return ONLY valid JSON matching this exact schema (no markdown fences):
+Use `<u>...</u>` for underlined words and `substitution_table` for substitution tables when applicable.
+Return ONLY valid JSON matching this schema (no markdown fences):
 {{
   "institution": "{institution}",
   "term_label": "{term_label}",
@@ -353,8 +387,9 @@ Return ONLY valid JSON matching this exact schema (no markdown fences):
       "items": [
         {{
           "number": 1,
-          "type": "mcq | short_answer | fill_in_blank | grammar_exercise",
+          "type": "mcq | short_answer | fill_in_blank | grammar_exercise | substitution_table",
           "question": "Question text",
+          "substitution_table": null,
           "options": ["A) ...", "B) ...", "C) ...", "D) ..."],
           "marks": 1,
           "answer": "Correct answer or model answer",
@@ -409,6 +444,60 @@ def _format_header_lines(data: dict, mode: str, duration: str) -> tuple[str, str
     return heading, "  |  ".join(p for p in parts if p)
 
 
+def _add_docx_runs_with_underline(
+    paragraph,
+    text: str,
+    bold: bool = False,
+    italic: bool = False,
+    font_size: float | None = None,
+) -> None:
+    """Append text to a DOCX paragraph, rendering <u>...</u> segments as real underlines."""
+    text = str(text or "")
+    pos = 0
+    for match in _UNDERLINE_RE.finditer(text):
+        if match.start() > pos:
+            plain = text[pos : match.start()]
+            r = paragraph.add_run(plain)
+            r.bold = bold
+            r.italic = italic
+            if font_size:
+                r.font.size = Pt(font_size)
+        underlined = match.group(1)
+        r_u = paragraph.add_run(underlined)
+        r_u.underline = True
+        r_u.bold = bold
+        r_u.italic = italic
+        if font_size:
+            r_u.font.size = Pt(font_size)
+        pos = match.end()
+
+    if pos < len(text):
+        r = paragraph.add_run(text[pos:])
+        r.bold = bold
+        r.italic = italic
+        if font_size:
+            r.font.size = Pt(font_size)
+
+
+def _add_docx_substitution_table(doc: Document, table_spec: dict) -> None:
+    """Render a real Word table for substitution table questions."""
+    headers = table_spec["headers"]
+    rows = table_spec["rows"]
+    tbl = doc.add_table(rows=1 + len(rows), cols=len(headers))
+    tbl.style = "Table Grid"
+
+    for c_idx, h_text in enumerate(headers):
+        cell_p = tbl.cell(0, c_idx).paragraphs[0]
+        _add_docx_runs_with_underline(cell_p, h_text, bold=True, font_size=10)
+
+    for r_idx, row in enumerate(rows):
+        for c_idx, val in enumerate(row):
+            cell_p = tbl.cell(r_idx + 1, c_idx).paragraphs[0]
+            _add_docx_runs_with_underline(cell_p, val, font_size=9.5)
+
+    doc.add_paragraph()
+
+
 def build_docx_bytes(data: dict, mode: str = "paper", duration: str = "60 Mins") -> bytes:
     """mode: 'paper' (questions only), 'answer_key' (answers only), or 'workbook'."""
     doc = Document()
@@ -444,30 +533,34 @@ def build_docx_bytes(data: dict, mode: str = "paper", duration: str = "60 Mins")
         doc.add_heading(sec.get("section_title", "Section"), level=2)
         if sec.get("section_instructions") and mode != "answer_key":
             p_inst = doc.add_paragraph()
-            p_inst.add_run(sec["section_instructions"]).italic = True
+            _add_docx_runs_with_underline(p_inst, sec["section_instructions"], italic=True)
 
         for item in sec.get("items", []):
             num = item.get("number", "")
             marks = item.get("marks", 1)
+            sub_tbl = _normalize_substitution_table(item)
             q_text = str(item.get("question", ""))
-            lines = q_text.split("\n")
+            lines = [ln for ln in q_text.splitlines() if not (sub_tbl and "|" in ln)]
+            first_line = lines[0] if lines else ""
 
             q_p = doc.add_paragraph()
-            run_q = q_p.add_run(f"{num}. {lines[0]}")
-            run_q.bold = True
-            run_q.font.size = Pt(11)
+            _add_docx_runs_with_underline(q_p, f"{num}. {first_line}", bold=True, font_size=11)
             if mode != "answer_key":
                 q_p.add_run(f"   [{marks} mark{'s' if marks != 1 else ''}]")
 
             for extra_line in lines[1:]:
                 if extra_line.strip():
-                    ep = doc.add_paragraph(extra_line)
+                    ep = doc.add_paragraph()
                     ep.paragraph_format.left_indent = Inches(0.3)
+                    _add_docx_runs_with_underline(ep, extra_line, font_size=10)
 
             if mode != "answer_key":
+                if sub_tbl:
+                    _add_docx_substitution_table(doc, sub_tbl)
                 for opt in item.get("options", []):
-                    opt_p = doc.add_paragraph(opt)
+                    opt_p = doc.add_paragraph()
                     opt_p.paragraph_format.left_indent = Inches(0.35)
+                    _add_docx_runs_with_underline(opt_p, opt, font_size=10)
                 if item.get("type") in ("short_answer", "writing_task") and not item.get("options"):
                     doc.add_paragraph(
                         "Answer: _________________________________________________________________"
@@ -479,11 +572,13 @@ def build_docx_bytes(data: dict, mode: str = "paper", duration: str = "60 Mins")
             else:
                 ans_p = doc.add_paragraph()
                 ans_p.paragraph_format.left_indent = Inches(0.3)
-                r_ans = ans_p.add_run(f"Answer: {item.get('answer', '')}")
-                r_ans.bold = True
+                ans_p.add_run("Answer: ").bold = True
+                _add_docx_runs_with_underline(ans_p, item.get("answer", ""), bold=True, font_size=10)
                 if item.get("explanation"):
-                    exp_p = doc.add_paragraph(f"Explanation: {item['explanation']}")
+                    exp_p = doc.add_paragraph()
                     exp_p.paragraph_format.left_indent = Inches(0.3)
+                    exp_p.add_run("Explanation: ").italic = True
+                    _add_docx_runs_with_underline(exp_p, item["explanation"], font_size=9.5)
 
     buf = io.BytesIO()
     doc.save(buf)
@@ -491,18 +586,29 @@ def build_docx_bytes(data: dict, mode: str = "paper", duration: str = "60 Mins")
     return buf.getvalue()
 
 
-def _esc_pdf(text: str) -> str:
-    return (
-        str(text)
-        .replace("&", "&amp;")
-        .replace("<", "&lt;")
-        .replace(">", "&gt;")
-        .replace("\n", "<br/>")
-    )
+def _esc_pdf_with_underline(text: str) -> str:
+    """Escape HTML for ReportLab while keeping <u>...</u> underlines intact."""
+    text = str(text or "")
+    parts: list[str] = []
+    pos = 0
+    for match in _UNDERLINE_RE.finditer(text):
+        if match.start() > pos:
+            chunk = text[pos : match.start()]
+            chunk = chunk.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+            parts.append(chunk)
+        inner = match.group(1).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+        parts.append(f"<u>{inner}</u>")
+        pos = match.end()
+
+    if pos < len(text):
+        tail = text[pos:].replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+        parts.append(tail)
+
+    return "".join(parts).replace("\n", "<br/>")
 
 
 def build_pdf_bytes(data: dict, mode: str = "paper", duration: str = "60 Mins") -> bytes:
-    """Generate a print-ready A4 PDF using ReportLab."""
+    """Generate a print-ready A4 PDF using ReportLab with tables and underlines."""
     buf = io.BytesIO()
     pdf = SimpleDocTemplate(
         buf,
@@ -554,12 +660,18 @@ def build_pdf_bytes(data: dict, mode: str = "paper", duration: str = "60 Mins") 
         spaceAfter=2,
         leading=13,
     )
+    cell_style = ParagraphStyle(
+        "Cell",
+        parent=styles["Normal"],
+        fontSize=8.5,
+        leading=11,
+    )
 
     story = []
     heading_text, meta_text = _format_header_lines(data, mode, duration)
 
-    story.append(Paragraph(_esc_pdf(heading_text), title_style))
-    story.append(Paragraph(_esc_pdf(meta_text), meta_style))
+    story.append(Paragraph(_esc_pdf_with_underline(heading_text), title_style))
+    story.append(Paragraph(_esc_pdf_with_underline(meta_text), meta_style))
 
     if mode in ("paper", "workbook"):
         info_table = Table(
@@ -579,27 +691,38 @@ def build_pdf_bytes(data: dict, mode: str = "paper", duration: str = "60 Mins") 
         story.append(Spacer(1, 10))
 
     if data.get("instructions"):
-        story.append(Paragraph(f"<b>Instructions:</b> {_esc_pdf(data['instructions'])}", styles["Normal"]))
+        story.append(
+            Paragraph(f"<b>Instructions:</b> {_esc_pdf_with_underline(data['instructions'])}", styles["Normal"])
+        )
         story.append(Spacer(1, 8))
 
     if mode == "workbook" and data.get("workbook_intro"):
         story.append(Paragraph("Lesson Overview", sec_style))
-        story.append(Paragraph(_esc_pdf(data["workbook_intro"]), styles["Normal"]))
+        story.append(Paragraph(_esc_pdf_with_underline(data["workbook_intro"]), styles["Normal"]))
         story.append(Spacer(1, 8))
+
+    avail_width = A4[0] - (3.6 * cm)
 
     for idx, sec in enumerate(data.get("sections", [])):
         if mode == "workbook" and idx > 0:
             story.append(PageBreak())
 
-        story.append(Paragraph(_esc_pdf(sec.get("section_title", "Section")), sec_style))
+        story.append(Paragraph(_esc_pdf_with_underline(sec.get("section_title", "Section")), sec_style))
         if sec.get("section_instructions") and mode != "answer_key":
-            story.append(Paragraph(f"<i>{_esc_pdf(sec['section_instructions'])}</i>", styles["Normal"]))
+            story.append(
+                Paragraph(f"<i>{_esc_pdf_with_underline(sec['section_instructions'])}</i>", styles["Normal"])
+            )
             story.append(Spacer(1, 4))
 
         for item in sec.get("items", []):
             num = item.get("number", "")
             marks = item.get("marks", 1)
-            q_text = _esc_pdf(item.get("question", ""))
+            sub_tbl = _normalize_substitution_table(item)
+            q_raw = str(item.get("question", ""))
+            if sub_tbl:
+                q_raw = "\n".join(ln for ln in q_raw.splitlines() if "|" not in ln).strip()
+            q_text = _esc_pdf_with_underline(q_raw)
+
             if mode != "answer_key":
                 story.append(
                     Paragraph(
@@ -607,8 +730,32 @@ def build_pdf_bytes(data: dict, mode: str = "paper", duration: str = "60 Mins") 
                         q_style,
                     )
                 )
+                if sub_tbl:
+                    col_count = len(sub_tbl["headers"])
+                    col_w = avail_width / max(1, col_count)
+                    tbl_data = [
+                        [Paragraph(f"<b>{_esc_pdf_with_underline(h)}</b>", cell_style) for h in sub_tbl["headers"]]
+                    ]
+                    for r in sub_tbl["rows"]:
+                        tbl_data.append([Paragraph(_esc_pdf_with_underline(c), cell_style) for c in r])
+                    pdf_tbl = Table(tbl_data, colWidths=[col_w] * col_count, repeatRows=1)
+                    pdf_tbl.setStyle(
+                        TableStyle([
+                            ("GRID", (0, 0), (-1, -1), 0.6, colors.HexColor("#4a5568")),
+                            ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#edf2f7")),
+                            ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                            ("TOPPADDING", (0, 0), (-1, -1), 5),
+                            ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
+                            ("LEFTPADDING", (0, 0), (-1, -1), 6),
+                            ("RIGHTPADDING", (0, 0), (-1, -1), 6),
+                        ])
+                    )
+                    story.append(Spacer(1, 4))
+                    story.append(pdf_tbl)
+                    story.append(Spacer(1, 6))
+
                 for opt in item.get("options", []):
-                    story.append(Paragraph(_esc_pdf(opt), opt_style))
+                    story.append(Paragraph(_esc_pdf_with_underline(opt), opt_style))
                 if item.get("type") in ("short_answer", "writing_task") and not item.get("options"):
                     story.append(Spacer(1, 6))
                     story.append(Paragraph("_" * 76, opt_style))
@@ -616,12 +763,17 @@ def build_pdf_bytes(data: dict, mode: str = "paper", duration: str = "60 Mins") 
                 story.append(Paragraph(f"<b>{num}.</b> {q_text}", q_style))
                 story.append(
                     Paragraph(
-                        f"<font color='#2f855a'><b>Answer:</b> {_esc_pdf(item.get('answer', ''))}</font>",
+                        f"<font color='#2f855a'><b>Answer:</b> {_esc_pdf_with_underline(item.get('answer', ''))}</font>",
                         opt_style,
                     )
                 )
                 if item.get("explanation"):
-                    story.append(Paragraph(f"<i>Explanation:</i> {_esc_pdf(item['explanation'])}", opt_style))
+                    story.append(
+                        Paragraph(
+                            f"<i>Explanation:</i> {_esc_pdf_with_underline(item['explanation'])}",
+                            opt_style,
+                        )
+                    )
 
     pdf.build(story)
     buf.seek(0)
