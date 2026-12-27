@@ -2,11 +2,13 @@ import io
 import json
 import os
 import re
+import time
 from docx import Document
 from docx.shared import Pt, Inches
 from docx.enum.text import WD_ALIGN_PARAGRAPH
 from google import genai
 from google.genai import types
+from google.genai.errors import APIError
 from reportlab.lib.pagesizes import A4
 from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
 from reportlab.lib.units import cm
@@ -19,6 +21,44 @@ from reportlab.platypus import (
     TableStyle,
     PageBreak,
 )
+
+
+GRAMMAR_TASK_TYPES = [
+    "Gap filling (with or without clues)",
+    "Changing sentences (transformation)",
+    "Using connectors / linking words",
+    "Using prepositions",
+    "Identifying parts of speech",
+    "Punctuation marks and capital letters",
+    "Right forms of verbs",
+    "Making sentences from a substitution table",
+    "Adding tag questions to sentences",
+    "Using modifiers",
+]
+
+WRITING_TASK_TYPES = [
+    "Paragraph writing",
+    "Formal letter / application or Email",
+    "Informal letter or Email",
+    "Dialogue writing",
+    "Report writing",
+    "Completing a story",
+    "Composition / Essay writing",
+]
+
+
+def parse_marks_list(raw: str, count: int, default: int = 12) -> list[int]:
+    """Parse comma-separated marks like '10, 12, 13, 15' into a list of length `count`."""
+    parts = [p.strip() for p in (raw or "").split(",") if p.strip()]
+    vals: list[int] = []
+    for p in parts[:count]:
+        try:
+            vals.append(max(1, int(p)))
+        except ValueError:
+            vals.append(default)
+    while len(vals) < count:
+        vals.append(vals[-1] if vals else default)
+    return vals
 
 
 def extract_text_from_upload(uploaded_file) -> str:
@@ -46,11 +86,161 @@ def _parse_json_safely(text: str) -> dict:
 
 
 def compute_total_marks(data: dict) -> int:
-    return sum(
-        int(item.get("marks", 1) or 1)
-        for sec in data.get("sections", [])
-        for item in sec.get("items", [])
+    total = 0
+    for sec in data.get("sections", []):
+        for item in sec.get("items", []):
+            if "marks" in item and item["marks"] is not None:
+                total += int(item["marks"])
+            else:
+                sub_count = int(item.get("sub_items", 1) or 1)
+                sub_marks = int(item.get("marks_per_sub", 1) or 1)
+                total += sub_count * sub_marks
+    return total
+
+
+def _call_gemini_json(client: genai.Client, prompt: str, temperature: float = 0.35) -> dict:
+    """Call Gemini with retry + fallback model for 429/503 spikes."""
+    models_to_try = ["gemini-3.5-flash-lite", "gemini-2.5-flash"]
+    last_err = None
+
+    for model_name in models_to_try:
+        for attempt in range(3):
+            try:
+                response = client.models.generate_content(
+                    model=model_name,
+                    contents=prompt,
+                    config=types.GenerateContentConfig(
+                        response_mime_type="application/json",
+                        temperature=temperature,
+                    ),
+                )
+                return _parse_json_safely(response.text or "")
+            except APIError as e:
+                last_err = e
+                if e.code in (429, 503) and attempt < 2:
+                    time.sleep(2 ** attempt)
+                    continue
+                break
+            except Exception as e:
+                last_err = e
+                if attempt < 1:
+                    time.sleep(1)
+                    continue
+                break
+
+    raise last_err
+
+
+def generate_single_section(
+    raw_text: str,
+    section_spec: dict,
+    start_number: int,
+    subject: str,
+    grade: str,
+    difficulty: str = "Standard",
+    set_label: str = "",
+    custom_instructions: str = "",
+) -> dict:
+    """Generate one section (A, B, C, or D) in its own API call."""
+    api_key = os.getenv("GEMINI_API_KEY")
+    if not api_key:
+        raise ValueError(
+            "GEMINI_API_KEY is not set. Add it to Streamlit Secrets or the app sidebar."
+        )
+
+    client = genai.Client(api_key=api_key)
+    item_specs = section_spec.get("item_specs") or []
+
+    if item_specs:
+        spec_lines = []
+        running_num = start_number
+        for spec in item_specs:
+            sub_n = int(spec.get("sub_items", 1))
+            sub_m = int(spec.get("marks_per_sub", 1))
+            total_m = sub_n * sub_m
+            note = (spec.get("note") or "").strip()
+            note_part = f" | Client instruction: {note}" if note else ""
+            spec_lines.append(
+                f"- Q{running_num}: {spec['label']} — {sub_n} sub-item(s) × {sub_m} mark(s) = {total_m} marks{note_part}"
+            )
+            running_num += 1
+        tasks_text = "\n".join(spec_lines)
+        expected_count = len(item_specs)
+    else:
+        tasks_list = section_spec.get("tasks") or []
+        tasks_text = (
+            "\n".join(f"- Item {start_number + i}: {t}" for i, t in enumerate(tasks_list))
+            or f"Create {section_spec['num_items']} items."
+        )
+        expected_count = int(section_spec["num_items"])
+
+    extra = custom_instructions.strip() or "None"
+    source_block = (
+        raw_text[:12000].strip()
+        if raw_text.strip()
+        else "No passage provided; create syllabus-aligned items."
     )
+
+    prompt = f"""
+You are an expert curriculum designer creating formal exam papers for schools, coaching centers, and tutors.
+Generate ONLY valid JSON (no markdown fences) for this section:
+
+- Section Title: {section_spec['title']}
+- Questions to generate: {expected_count} (numbered {start_number} to {start_number + expected_count - 1})
+- Subject: {subject} | Grade: {grade} | Difficulty: {difficulty} | Set: {set_label or "Set A"}
+- Global Client Instructions: {extra}
+
+Exact per-question specification (HONOR EVERY sub-item count, mark total, and client instruction):
+{tasks_text}
+
+Schema:
+{{
+  "section_title": "{section_spec['title']}",
+  "section_instructions": "Clear student instruction",
+  "items": [
+    {{
+      "number": {start_number},
+      "type": "grammar_exercise | mcq | fill_in_blank | short_answer | writing_task",
+      "sub_items": 10,
+      "marks_per_sub": 1,
+      "marks": 10,
+      "question": "Full prompt with sub-items numbered/labeled on separate lines (e.g., (1)..(10) or (a)..(e)); for substitution tables format with | separators",
+      "options": [],
+      "answer": "Answers matching every sub-item in order",
+      "explanation": "Concise marking note or grammar rule"
+    }}
+  ]
+}}
+
+Rules:
+- Generate EXACTLY {expected_count} items in `items`.
+- Match `sub_items`, `marks_per_sub`, and `marks = sub_items * marks_per_sub` to the spec above.
+- Follow any per-question client instruction (clues, word limits, transformations, tone, or format) strictly.
+- Use clear British/international classroom English.
+
+Source Content:
+{source_block}
+"""
+
+    sec_data = _call_gemini_json(client, prompt, temperature=0.35)
+    sec_data.setdefault("section_title", section_spec["title"])
+    sec_data.setdefault("section_instructions", "")
+    items = sec_data.get("items", [])
+
+    for idx, item in enumerate(items):
+        item["number"] = start_number + idx
+        if idx < len(item_specs):
+            spec = item_specs[idx]
+            sub_n = int(spec.get("sub_items", 1))
+            sub_m = int(spec.get("marks_per_sub", 1))
+            item["sub_items"] = sub_n
+            item["marks_per_sub"] = sub_m
+            item["marks"] = sub_n * sub_m
+        else:
+            item["marks"] = int(item.get("marks") or section_spec.get("marks_per_item", 1))
+
+    sec_data["items"] = items
+    return sec_data
 
 
 def generate_structured_content(
@@ -65,8 +255,64 @@ def generate_structured_content(
     set_label: str = "",
     difficulty: str = "Standard",
     custom_instructions: str = "",
+    section_specs: list[dict] | None = None,
+    progress_callback=None,
+    existing_sections: dict[int, dict] | None = None,
 ) -> dict:
-    """Use Gemini to organize raw educational text into structured JSON."""
+    """
+    Generate either:
+    - Batched multi-section exam paper (when `section_specs` is provided), supporting resume/retry per section index.
+    - Single-call document (MCQ Generator / Grammar Worksheet / Workbook).
+    """
+    if section_specs:
+        existing = existing_sections or {}
+        merged_sections: list[dict] = []
+        current_num = 1
+        total_secs = len(section_specs)
+
+        for idx, spec in enumerate(section_specs):
+            if idx in existing:
+                sec = existing[idx]
+            else:
+                if progress_callback:
+                    progress_callback(idx / total_secs, f"Generating {spec['title']}...")
+                sec = generate_single_section(
+                    raw_text=raw_text,
+                    section_spec=spec,
+                    start_number=current_num,
+                    subject=subject,
+                    grade=grade,
+                    difficulty=difficulty,
+                    set_label=set_label,
+                    custom_instructions=custom_instructions,
+                )
+                existing[idx] = sec
+
+            items = sec.get("items", [])
+            for i_item, item in enumerate(items):
+                item["number"] = current_num + i_item
+            merged_sections.append(sec)
+            current_num += len(items) or int(spec.get("num_items", 1))
+
+        if progress_callback:
+            progress_callback(1.0, "All sections ready!")
+
+        return {
+            "institution": institution,
+            "term_label": term_label,
+            "set_label": set_label,
+            "title": title,
+            "subject": subject,
+            "grade": grade,
+            "difficulty": difficulty,
+            "instructions": (
+                "Answer all questions. Marks are indicated against each question. "
+                "Write clearly and manage your time across all sections."
+            ),
+            "sections": merged_sections,
+            "workbook_intro": "",
+        }
+
     api_key = os.getenv("GEMINI_API_KEY")
     if not api_key:
         raise ValueError(
@@ -74,7 +320,6 @@ def generate_structured_content(
         )
 
     client = genai.Client(api_key=api_key)
-
     extra_notes = custom_instructions.strip() or "None"
     prompt = f"""
 You are an expert curriculum designer and exam formatter serving schools, coaching centers, and private tutors.
@@ -121,29 +366,10 @@ Return ONLY valid JSON matching this exact schema (no markdown fences):
   "workbook_intro": "Optional short lesson summary/notes (useful for Workbooks)"
 }}
 
-Guidelines:
-- Honor Custom Instructions from Client and Difficulty strictly.
-- If Set/Version is provided (e.g., Set B), vary phrasing and distractors while staying faithful to the source text.
-- If doc_type is "MCQ Generator", make all items type "mcq" with 4 options (A, B, C, D).
-- If doc_type is "Grammar Worksheet", include fill_in_blank, sentence correction, or grammar_exercise items.
-- If doc_type is "Question Paper", mix Section A (MCQs) and Section B (Short Answer questions).
-- If doc_type is "Workbook", include a helpful `workbook_intro` lesson summary plus multiple sections (Practice MCQs, Grammar/Fill-in-the-Blanks, and Short Answer Writing).
-- Always populate `answer` and `explanation` for every item so the Answer Key can be generated separately.
-
 Source Content:
 {raw_text[:15000]}
 """
-
-    response = client.models.generate_content(
-        model="gemini-3.5-flash-lite",
-        contents=prompt,
-        config=types.GenerateContentConfig(
-            response_mime_type="application/json",
-            temperature=0.35,
-        ),
-    )
-
-    data = _parse_json_safely(response.text or "")
+    data = _call_gemini_json(client, prompt, temperature=0.35)
     data.setdefault("institution", institution)
     data.setdefault("term_label", term_label)
     data.setdefault("set_label", set_label)
@@ -172,14 +398,13 @@ def _format_header_lines(data: dict, mode: str, duration: str) -> tuple[str, str
         parts.append(data["institution"].strip())
     if (data.get("term_label") or "").strip():
         parts.append(data["term_label"].strip())
-        parts.append(f"Subject: {data.get('subject', '')}")
+    parts.append(f"Subject: {data.get('subject', '')}")
     parts.append(f"Grade: {data.get('grade', '')}")
     if (data.get("difficulty") or "").strip():
         parts.append(f"Level: {data['difficulty'].strip()}")
     if mode == "paper":
         parts.append(f"Time: {duration}")
         parts.append(f"Total Marks: {compute_total_marks(data)}")
-
 
     return heading, "  |  ".join(p for p in parts if p)
 
@@ -189,10 +414,10 @@ def build_docx_bytes(data: dict, mode: str = "paper", duration: str = "60 Mins")
     doc = Document()
 
     for section in doc.sections:
-        section.top_margin = Inches(0.75)
-        section.bottom_margin = Inches(0.75)
-        section.left_margin = Inches(0.8)
-        section.right_margin = Inches(0.8)
+        section.top_margin = Inches(0.7)
+        section.bottom_margin = Inches(0.7)
+        section.left_margin = Inches(0.75)
+        section.right_margin = Inches(0.75)
 
     heading_text, meta_text = _format_header_lines(data, mode, duration)
 
@@ -224,21 +449,30 @@ def build_docx_bytes(data: dict, mode: str = "paper", duration: str = "60 Mins")
         for item in sec.get("items", []):
             num = item.get("number", "")
             marks = item.get("marks", 1)
+            q_text = str(item.get("question", ""))
+            lines = q_text.split("\n")
+
             q_p = doc.add_paragraph()
-            run_q = q_p.add_run(f"{num}. {item.get('question', '')}")
+            run_q = q_p.add_run(f"{num}. {lines[0]}")
             run_q.bold = True
             run_q.font.size = Pt(11)
-
             if mode != "answer_key":
                 q_p.add_run(f"   [{marks} mark{'s' if marks != 1 else ''}]")
+
+            for extra_line in lines[1:]:
+                if extra_line.strip():
+                    ep = doc.add_paragraph(extra_line)
+                    ep.paragraph_format.left_indent = Inches(0.3)
+
+            if mode != "answer_key":
                 for opt in item.get("options", []):
                     opt_p = doc.add_paragraph(opt)
                     opt_p.paragraph_format.left_indent = Inches(0.35)
-                if item.get("type") in ("short_answer", "grammar_exercise") and not item.get("options"):
+                if item.get("type") in ("short_answer", "writing_task") and not item.get("options"):
                     doc.add_paragraph(
                         "Answer: _________________________________________________________________"
                     )
-                    if mode == "workbook":
+                    if mode == "workbook" or item.get("type") == "writing_task":
                         doc.add_paragraph(
                             "________________________________________________________________________"
                         )
@@ -257,6 +491,16 @@ def build_docx_bytes(data: dict, mode: str = "paper", duration: str = "60 Mins")
     return buf.getvalue()
 
 
+def _esc_pdf(text: str) -> str:
+    return (
+        str(text)
+        .replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace("\n", "<br/>")
+    )
+
+
 def build_pdf_bytes(data: dict, mode: str = "paper", duration: str = "60 Mins") -> bytes:
     """Generate a print-ready A4 PDF using ReportLab."""
     buf = io.BytesIO()
@@ -273,14 +517,14 @@ def build_pdf_bytes(data: dict, mode: str = "paper", duration: str = "60 Mins") 
     title_style = ParagraphStyle(
         "DocTitle",
         parent=styles["Title"],
-        fontSize=18,
+        fontSize=17,
         spaceAfter=6,
         textColor=colors.HexColor("#1a365d"),
     )
     meta_style = ParagraphStyle(
         "Meta",
         parent=styles["Normal"],
-        fontSize=9.5,
+        fontSize=9,
         alignment=1,
         spaceAfter=10,
         textColor=colors.HexColor("#4a5568"),
@@ -288,7 +532,7 @@ def build_pdf_bytes(data: dict, mode: str = "paper", duration: str = "60 Mins") 
     sec_style = ParagraphStyle(
         "SectionHeader",
         parent=styles["Heading2"],
-        fontSize=13,
+        fontSize=12.5,
         spaceBefore=12,
         spaceAfter=4,
         keepWithNext=True,
@@ -297,17 +541,16 @@ def build_pdf_bytes(data: dict, mode: str = "paper", duration: str = "60 Mins") 
     q_style = ParagraphStyle(
         "Question",
         parent=styles["Normal"],
-        fontSize=10.5,
+        fontSize=10,
         spaceBefore=6,
         spaceAfter=2,
         leading=14,
-        keepWithNext=True,
     )
     opt_style = ParagraphStyle(
         "Option",
         parent=styles["Normal"],
-        fontSize=10,
-        leftIndent=18,
+        fontSize=9.5,
+        leftIndent=16,
         spaceAfter=2,
         leading=13,
     )
@@ -315,8 +558,8 @@ def build_pdf_bytes(data: dict, mode: str = "paper", duration: str = "60 Mins") 
     story = []
     heading_text, meta_text = _format_header_lines(data, mode, duration)
 
-    story.append(Paragraph(heading_text, title_style))
-    story.append(Paragraph(meta_text, meta_style))
+    story.append(Paragraph(_esc_pdf(heading_text), title_style))
+    story.append(Paragraph(_esc_pdf(meta_text), meta_style))
 
     if mode in ("paper", "workbook"):
         info_table = Table(
@@ -336,52 +579,49 @@ def build_pdf_bytes(data: dict, mode: str = "paper", duration: str = "60 Mins") 
         story.append(Spacer(1, 10))
 
     if data.get("instructions"):
-        story.append(Paragraph(f"<b>Instructions:</b> {data['instructions']}", styles["Normal"]))
+        story.append(Paragraph(f"<b>Instructions:</b> {_esc_pdf(data['instructions'])}", styles["Normal"]))
         story.append(Spacer(1, 8))
 
     if mode == "workbook" and data.get("workbook_intro"):
         story.append(Paragraph("Lesson Overview", sec_style))
-        story.append(Paragraph(data["workbook_intro"], styles["Normal"]))
+        story.append(Paragraph(_esc_pdf(data["workbook_intro"]), styles["Normal"]))
         story.append(Spacer(1, 8))
 
     for idx, sec in enumerate(data.get("sections", [])):
         if mode == "workbook" and idx > 0:
             story.append(PageBreak())
 
-        story.append(Paragraph(sec.get("section_title", "Section"), sec_style))
+        story.append(Paragraph(_esc_pdf(sec.get("section_title", "Section")), sec_style))
         if sec.get("section_instructions") and mode != "answer_key":
-            story.append(Paragraph(f"<i>{sec['section_instructions']}</i>", styles["Normal"]))
+            story.append(Paragraph(f"<i>{_esc_pdf(sec['section_instructions'])}</i>", styles["Normal"]))
             story.append(Spacer(1, 4))
 
         for item in sec.get("items", []):
             num = item.get("number", "")
             marks = item.get("marks", 1)
-            q_text = item.get("question", "")
+            q_text = _esc_pdf(item.get("question", ""))
             if mode != "answer_key":
                 story.append(
                     Paragraph(
-                        f"<b>{num}. {q_text}</b> &nbsp;<i>[{marks} mark{'s' if marks != 1 else ''}]</i>",
+                        f"<b>{num}.</b> {q_text} &nbsp;<i>[{marks} mark{'s' if marks != 1 else ''}]</i>",
                         q_style,
                     )
                 )
                 for opt in item.get("options", []):
-                    story.append(Paragraph(opt, opt_style))
-                if item.get("type") in ("short_answer", "grammar_exercise") and not item.get("options"):
-                    story.append(Spacer(1, 8))
-                    story.append(Paragraph("_" * 78, opt_style))
-                    if mode == "workbook":
-                        story.append(Spacer(1, 6))
-                        story.append(Paragraph("_" * 78, opt_style))
+                    story.append(Paragraph(_esc_pdf(opt), opt_style))
+                if item.get("type") in ("short_answer", "writing_task") and not item.get("options"):
+                    story.append(Spacer(1, 6))
+                    story.append(Paragraph("_" * 76, opt_style))
             else:
-                story.append(Paragraph(f"<b>{num}. {q_text}</b>", q_style))
+                story.append(Paragraph(f"<b>{num}.</b> {q_text}", q_style))
                 story.append(
                     Paragraph(
-                        f"<font color='#2f855a'><b>Answer:</b> {item.get('answer', '')}</font>",
+                        f"<font color='#2f855a'><b>Answer:</b> {_esc_pdf(item.get('answer', ''))}</font>",
                         opt_style,
                     )
                 )
                 if item.get("explanation"):
-                    story.append(Paragraph(f"<i>Explanation:</i> {item['explanation']}", opt_style))
+                    story.append(Paragraph(f"<i>Explanation:</i> {_esc_pdf(item['explanation'])}", opt_style))
 
     pdf.build(story)
     buf.seek(0)
