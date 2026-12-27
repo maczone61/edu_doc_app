@@ -1,3 +1,4 @@
+import html
 import io
 import os
 import re
@@ -27,6 +28,82 @@ st.caption(
 
 if "section_cache" not in st.session_state:
     st.session_state["section_cache"] = {}
+
+_UNDERLINE_TAG_RE = re.compile(r"<u>(.*?)</u>", re.DOTALL | re.IGNORECASE)
+_STRIP_UNDERLINE_RE = re.compile(r"</?u\b[^>]*>", re.IGNORECASE)
+_WRITING_KW = (
+    "paragraph",
+    "letter",
+    "email",
+    "e-mail",
+    "dialogue",
+    "report",
+    "story",
+    "composition",
+    "essay",
+    "application",
+    "writing",
+)
+
+
+def _is_writing_preview_item(item: dict) -> bool:
+    if str(item.get("type", "")).lower().strip() == "writing_task":
+        return True
+    label = str(item.get("label", "")).lower()
+    return any(k in label for k in _WRITING_KW)
+
+
+def _preview_html(text: str, allow_underline: bool = True) -> str:
+    """Safely format text for Streamlit HTML preview while preserving <u>...</u>."""
+    raw = str(text or "")
+    if not allow_underline:
+        raw = _STRIP_UNDERLINE_RE.sub("", raw)
+
+    parts: list[str] = []
+    pos = 0
+    for m in _UNDERLINE_TAG_RE.finditer(raw):
+        if m.start() > pos:
+            parts.append(html.escape(raw[pos : m.start()]))
+        inner = html.escape(m.group(1))
+        parts.append(f"<u>{inner}</u>" if allow_underline else inner)
+        pos = m.end()
+
+    if pos < len(raw):
+        parts.append(html.escape(raw[pos:]))
+
+    return "".join(parts).replace("\n", "<br>")
+
+
+def _render_preview_table(tbl: dict, allow_underline: bool = True) -> None:
+    headers = [str(h).strip() for h in (tbl.get("headers") or [])]
+    rows = [r for r in (tbl.get("rows") or []) if isinstance(r, list)]
+    if not headers or not rows:
+        return
+
+    cols = max(3, len(headers), max(len(r) for r in rows))
+    headers = (headers + [f"Column {i + 1}" for i in range(cols)])[:cols]
+    norm_rows = [(list(r) + [""] * cols)[:cols] for r in rows]
+
+    th_html = "".join(
+        f"<th style='border:1px solid #4a5568;background:#edf2f7;padding:6px 8px;text-align:left;'>"
+        f"{_preview_html(h, allow_underline=allow_underline)}</th>"
+        for h in headers
+    )
+    body_html = ""
+    for r in norm_rows:
+        tds = "".join(
+            f"<td style='border:1px solid #4a5568;padding:6px 8px;vertical-align:top;'>"
+            f"{_preview_html(c, allow_underline=allow_underline)}</td>"
+            for c in r
+        )
+        body_html += f"<tr>{tds}</tr>"
+
+    st.markdown(
+        f"<div style='overflow-x:auto;margin:6px 0 10px 0;'>"
+        f"<table style='border-collapse:collapse;width:100%;font-size:0.92rem;'>"
+        f"<thead><tr>{th_html}</tr></thead><tbody>{body_html}</tbody></table></div>",
+        unsafe_allow_html=True,
+    )
 
 
 def render_custom_rows(
@@ -62,9 +139,9 @@ def render_custom_rows(
         else:
             label = c1.text_input(f"Q{i+1} Type", value=d_lbl, key=f"{prefix}_lbl_{i}")
 
-        sub_n = c2.number_input(f"Sub-items", min_value=1, max_value=30, value=d_sub, key=f"{prefix}_sub_{i}")
-        sub_m = c3.number_input(f"Marks/sub", min_value=1, max_value=50, value=d_marks, key=f"{prefix}_m_{i}")
-        note = c4.text_input(f"Client instruction", value=d_note, key=f"{prefix}_note_{i}")
+        sub_n = c2.number_input("Sub-items", min_value=1, max_value=30, value=d_sub, key=f"{prefix}_sub_{i}")
+        sub_m = c3.number_input("Marks/sub", min_value=1, max_value=50, value=d_marks, key=f"{prefix}_m_{i}")
+        note = c4.text_input("Client instruction", value=d_note, key=f"{prefix}_note_{i}")
         rows.append(
             {
                 "label": label,
@@ -287,6 +364,7 @@ if run_generate:
         st.error("Please enter your Gemini API Key in the sidebar or Streamlit Secrets.")
     else:
         progress_bar = st.progress(0.0, text="Starting generation...")
+        cache_copy = dict(st.session_state.get("section_cache") or {})
         try:
             structured = generate_structured_content(
                 raw_text=raw_text,
@@ -302,16 +380,20 @@ if run_generate:
                 custom_instructions=custom_instructions,
                 section_specs=section_specs,
                 progress_callback=lambda pct, msg: progress_bar.progress(pct, text=msg),
-                existing_sections=st.session_state.get("section_cache"),
+                existing_sections=cache_copy,
             )
+            st.session_state["section_cache"] = cache_copy
             progress_bar.empty()
             st.session_state["structured_data"] = structured
             st.session_state["doc_mode"] = "workbook" if doc_type == "Workbook" else "paper"
             st.session_state["duration"] = duration
             st.success("Documents generated successfully! Any already-completed sections were reused.")
         except Exception as e:
+            st.session_state["section_cache"] = cache_copy
             progress_bar.empty()
-            st.error(f"Generation failed: {e}. Click 'Generate Documents' again to resume from the last completed section.")
+            st.error(
+                f"Generation failed: {e}. Click 'Generate Documents' again to resume from the last completed section."
+            )
 
 # Preview & Download
 if "structured_data" in st.session_state:
@@ -376,10 +458,39 @@ if "structured_data" in st.session_state:
         for sec in data.get("sections", []):
             st.markdown(f"### {sec.get('section_title', '')}")
             for item in sec.get("items", []):
-                st.markdown(
-                    f"**{item.get('number')}.** {item.get('question')} "
-                    f"*[{item.get('marks', 1)} mark(s)]*"
+                is_writing = _is_writing_preview_item(item)
+                allow_u = not is_writing or "underline" in str(item.get("note", "")).lower()
+                tbl = item.get("substitution_table")
+                has_tbl = isinstance(tbl, dict) and tbl.get("headers") and tbl.get("rows")
+
+                q_text = item.get("question") or (
+                    "Make five meaningful sentences using the substitution table below."
+                    if has_tbl
+                    else ""
                 )
+                marks = item.get("marks", 1)
+
+                st.markdown(
+                    f"<p style='margin:8px 0 4px 0;'><b>{html.escape(str(item.get('number', '')))}.</b> "
+                    f"{_preview_html(q_text, allow_underline=allow_u)} "
+                    f"<i>[{marks} mark(s)]</i></p>",
+                    unsafe_allow_html=True,
+                )
+
+                if has_tbl:
+                    _render_preview_table(tbl, allow_underline=allow_u)
+
                 for opt in item.get("options", []):
-                    st.write(f"- {opt}")
-                st.caption(f"Answer: {item.get('answer')} | {item.get('explanation', '')}")
+                    st.markdown(
+                        f"<div style='margin-left:18px;'>• {_preview_html(opt, allow_underline=allow_u)}</div>",
+                        unsafe_allow_html=True,
+                    )
+
+                ans_html = _preview_html(item.get("answer", ""), allow_underline=allow_u)
+                exp_html = _preview_html(item.get("explanation", ""), allow_underline=allow_u)
+                suffix = f" | {exp_html}" if str(item.get("explanation", "")).strip() else ""
+                st.markdown(
+                    f"<div style='color:#4a5568;font-size:0.86rem;margin-bottom:10px;'>"
+                    f"Answer: {ans_html}{suffix}</div>",
+                    unsafe_allow_html=True,
+                )
