@@ -49,10 +49,25 @@ WRITING_TASK_TYPES = [
 ]
 
 _UNDERLINE_RE = re.compile(r"<u>([^<]+?)</u>", re.DOTALL | re.IGNORECASE)
+_HTML_UNDERLINE_STRIP_RE = re.compile(r"</?u\b[^>]*>", re.IGNORECASE)
 _MARKDOWN_BOLD_RE = re.compile(r"\*\*(.+?)\*\*", re.DOTALL)
 _DOUBLE_UNDER_RE = re.compile(r"(?<!_)__(?!_)(.+?)(?<!_)__(?!_)", re.DOTALL)
 _QUOTED_WORD_RE = re.compile(r"""(?:['"])([A-Za-z][A-Za-z'-]{0,30})(?:['"])""")
 _STAR_WORD_RE = re.compile(r"(?<!\*)\*([A-Za-z][A-Za-z'-]{0,30})\*(?!\*)")
+
+_WRITING_KEYWORDS = (
+    "paragraph",
+    "letter",
+    "email",
+    "e-mail",
+    "dialogue",
+    "report",
+    "story",
+    "composition",
+    "essay",
+    "application",
+    "writing",
+)
 
 
 def parse_marks_list(raw: str, count: int, default: int = 12) -> list[int]:
@@ -106,6 +121,18 @@ def compute_total_marks(data: dict) -> int:
     return total
 
 
+def _is_writing_item(item: dict) -> bool:
+    item_type = str(item.get("type", "")).lower().strip()
+    if item_type == "writing_task":
+        return True
+    label = str(item.get("label", "")).lower()
+    return any(k in label for k in _WRITING_KEYWORDS)
+
+
+def _strip_underlines(text: str) -> str:
+    return _HTML_UNDERLINE_STRIP_RE.sub("", str(text or ""))
+
+
 def _normalize_markup_for_export(text: str) -> str:
     """Normalize __underline__ and **bold** tags before DOCX/PDF rendering."""
     s = str(text or "")
@@ -118,14 +145,31 @@ def _normalize_markup_for_export(text: str) -> str:
 
 def _repair_parts_of_speech_underlines(item: dict) -> dict:
     """Ensure target words in parts-of-speech / underline questions are wrapped in <u>...</u>."""
-    label_blob = " ".join(
-        str(item.get(k, "")) for k in ("type", "label", "question", "answer")
-    ).lower()
-    if "part" not in label_blob and "speech" not in label_blob and "underline" not in label_blob:
+    if _is_writing_item(item):
+        note_l = str(item.get("note", "")).lower()
+        if "underline" not in note_l:
+            item["question"] = _strip_underlines(item.get("question", ""))
+            item["answer"] = _strip_underlines(item.get("answer", ""))
+            item["explanation"] = _strip_underlines(item.get("explanation", ""))
         return item
 
+    type_or_label = " ".join(
+        str(item.get(k, "")) for k in ("type", "label")
+    ).lower()
     q_text = str(item.get("question", ""))
-    if "<u>" in q_text.lower():
+    q_lower = q_text.lower()
+
+    is_pos_item = (
+        "part" in type_or_label
+        or "speech" in type_or_label
+        or "underline" in type_or_label
+        or "parts of speech" in q_lower
+        or "part of speech" in q_lower
+    )
+    if not is_pos_item:
+        return item
+
+    if "<u>" in q_lower:
         return item
 
     ans_text = str(item.get("answer", ""))
@@ -170,6 +214,40 @@ def _set_docx_table_borders(table, color: str = "4A5568", sz: str = "6") -> None
     tblPr.append(borders)
 
 
+def _fallback_substitution_table_from_answer(item: dict) -> dict | None:
+    """Build a 3-column / 6-row substitution grid if Gemini omitted `substitution_table`."""
+    blob = " ".join(
+        str(item.get(k, "")) for k in ("type", "label", "question", "answer")
+    ).lower()
+    if "substitution" not in blob and item.get("type") != "substitution_table":
+        return None
+
+    headers = [
+        "Column A (Subject)",
+        "Column B (Verb / Auxiliary)",
+        "Column C (Object / Extension)",
+    ]
+    ans_text = _strip_underlines(str(item.get("answer", "")).strip())
+    sentences = [
+        re.sub(r"^\([a-e0-9]+\)\s*", "", s).strip()
+        for s in re.split(r"(?<=[.!?])\s+(?=\([a-e0-9]+\)|[A-Z])", ans_text)
+        if s.strip()
+    ][:5]
+
+    rows = []
+    for sent in sentences:
+        words = sent.split()
+        c1 = " ".join(words[:2]) if len(words) >= 2 else sent
+        c2 = " ".join(words[2:4]) if len(words) >= 4 else ""
+        c3 = " ".join(words[4:]) if len(words) > 4 else ""
+        rows.append([c1, c2, c3])
+
+    while len(rows) < 6:
+        rows.append(["", "", ""])
+
+    return {"headers": headers, "rows": rows}
+
+
 def _normalize_substitution_table(item: dict) -> dict | None:
     """Return a clean 3-column (or N-column) grid with header + rows, stripping pipe text."""
     raw_tbl = item.get("substitution_table")
@@ -198,7 +276,7 @@ def _normalize_substitution_table(item: dict) -> dict | None:
             headers, rows = parsed[0], parsed[1:]
 
     if not headers or not rows:
-        return None
+        return _fallback_substitution_table_from_answer(item)
 
     col_count = max(3, len(headers), max(len(r) for r in rows))
     headers = (headers + [f"Column {i + 1}" for i in range(col_count)])[:col_count]
@@ -328,9 +406,10 @@ Schema:
 Formatting Rules:
 - Generate EXACTLY {expected_count} items in `items`.
 - Match `sub_items`, `marks_per_sub`, and `marks = sub_items * marks_per_sub` to the spec above.
-- For UNDERLINED words/phrases (e.g., parts of speech, modifiers, error correction, tag-question targets), ALWAYS wrap ONLY the target words in `<u>like this</u>` inside `question` and `answer` (never use markdown asterisks for underlining).
-- For **parts of speech** items, EVERY single sub-item (a)–(e) MUST contain `<u>target word</u>`—never leave a target word un-tagged or in `**bold**`. Example: `(a) The <u>swift</u> river flows past the town.`
-- For **substitution tables**, set `"type": "substitution_table"` and populate `"substitution_table"` with **3 columns** (`Column A / Subject`, `Column B / Verb`, `Column C / Object & Extension`) and **6–7 rows** (1 header + 5 sentence rows + 1 extension row), and keep `question` as the short instruction (do NOT put pipe tables inside `question`).
+- For UNDERLINED words/phrases in grammar items (e.g., parts of speech, modifiers, error correction), ALWAYS wrap ONLY the target words in `<u>like this</u>` inside `question` and `answer`.
+- For **parts of speech** items, EVERY single sub-item (a)–(e) MUST contain `<u>target word</u>`. Example: `(a) The <u>swift</u> river flows past the town.`
+- Do NOT put `<u>...</u>` tags in writing tasks (paragraphs, letters, emails, dialogues, reports, stories, essays).
+- For **substitution tables**, set `"type": "substitution_table"` and populate `"substitution_table"` with **3 columns** and **6–7 rows** (1 header + 5 sentence rows + 1 extension row), and keep `question` as the short instruction (do NOT put pipe tables inside `question`).
 - Follow any per-question client instruction strictly. Use clear British/international classroom English.
 
 Source Content:
@@ -351,7 +430,8 @@ Source Content:
             item["sub_items"] = sub_n
             item["marks_per_sub"] = sub_m
             item["marks"] = sub_n * sub_m
-            item.setdefault("label", spec.get("label", ""))
+            item["label"] = spec.get("label", "")
+            item["note"] = spec.get("note", "")
         else:
             item["marks"] = int(item.get("marks") or section_spec.get("marks_per_item", 1))
         _repair_parts_of_speech_underlines(item)
@@ -655,6 +735,7 @@ def build_docx_bytes(data: dict, mode: str = "paper", duration: str = "60 Mins")
             _repair_parts_of_speech_underlines(item)
             num = item.get("number", "")
             marks = item.get("marks", 1)
+            is_writing = _is_writing_item(item)
             sub_tbl = _normalize_substitution_table(item)
             q_text = str(item.get("question", ""))
             lines = [ln for ln in q_text.splitlines() if not (sub_tbl and "|" in ln)]
@@ -664,6 +745,8 @@ def build_docx_bytes(data: dict, mode: str = "paper", duration: str = "60 Mins")
             _add_docx_runs_with_underline(q_p, f"{num}. {first_line}", bold=True, font_size=11)
             if mode != "answer_key":
                 q_p.add_run(f"   [{marks} mark{'s' if marks != 1 else ''}]")
+            if is_writing:
+                q_p.paragraph_format.space_after = Pt(8)
 
             for extra_line in lines[1:]:
                 if extra_line.strip():
@@ -678,11 +761,11 @@ def build_docx_bytes(data: dict, mode: str = "paper", duration: str = "60 Mins")
                     opt_p = doc.add_paragraph()
                     opt_p.paragraph_format.left_indent = Inches(0.35)
                     _add_docx_runs_with_underline(opt_p, opt, font_size=10)
-                if item.get("type") in ("short_answer", "writing_task") and not item.get("options"):
+                if item.get("type") == "short_answer" and not item.get("options"):
                     doc.add_paragraph(
                         "Answer: _________________________________________________________________"
                     )
-                    if mode == "workbook" or item.get("type") == "writing_task":
+                    if mode == "workbook":
                         doc.add_paragraph(
                             "________________________________________________________________________"
                         )
@@ -839,6 +922,7 @@ def build_pdf_bytes(data: dict, mode: str = "paper", duration: str = "60 Mins") 
             _repair_parts_of_speech_underlines(item)
             num = item.get("number", "")
             marks = item.get("marks", 1)
+            is_writing = _is_writing_item(item)
             sub_tbl = _normalize_substitution_table(item)
             q_raw = str(item.get("question", ""))
             if sub_tbl:
@@ -878,9 +962,11 @@ def build_pdf_bytes(data: dict, mode: str = "paper", duration: str = "60 Mins") 
 
                 for opt in item.get("options", []):
                     story.append(Paragraph(_esc_pdf_with_underline(opt), opt_style))
-                if item.get("type") in ("short_answer", "writing_task") and not item.get("options"):
+                if item.get("type") == "short_answer" and not item.get("options"):
                     story.append(Spacer(1, 6))
                     story.append(Paragraph("_" * 76, opt_style))
+                elif is_writing:
+                    story.append(Spacer(1, 10))
             else:
                 story.append(Paragraph(f"<b>{num}.</b> {q_text}", q_style))
                 story.append(
