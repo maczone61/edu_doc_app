@@ -54,6 +54,8 @@ _MARKDOWN_BOLD_RE = re.compile(r"\*\*(.+?)\*\*", re.DOTALL)
 _DOUBLE_UNDER_RE = re.compile(r"(?<!_)__(?!_)(.+?)(?<!_)__(?!_)", re.DOTALL)
 _QUOTED_WORD_RE = re.compile(r"""(?:['"])([A-Za-z][A-Za-z'-]{0,30})(?:['"])""")
 _STAR_WORD_RE = re.compile(r"(?<!\*)\*([A-Za-z][A-Za-z'-]{0,30})\*(?!\*)")
+_ANY_U_OPEN_RE = re.compile(r"<u\b[^>]*>", re.IGNORECASE)
+_ANY_U_CLOSE_RE = re.compile(r"</u\s*>", re.IGNORECASE)
 
 _WRITING_KEYWORDS = (
     "paragraph",
@@ -132,24 +134,16 @@ def _is_writing_item(item: dict) -> bool:
 def _strip_underlines(text: str) -> str:
     return _HTML_UNDERLINE_STRIP_RE.sub("", str(text or ""))
 
-_MALFORMED_U_TAG_RE = re.compile(r"</?u\s*/?>", re.IGNORECASE)
-_ANY_U_OPEN_RE = re.compile(r"<u\b[^>]*>", re.IGNORECASE)
-_ANY_U_CLOSE_RE = re.compile(r"</u\s*>", re.IGNORECASE)
-
 
 def _sanitize_underline_tags(text: str) -> str:
-    """Repair broken/nested <u> tags (like <u/u> or double <u>) before export."""
+    """Repair broken or nested <u> tags before DOCX/PDF export."""
     s = str(text or "")
-    # Collapse obviously broken self-closing/slash-only tags
     s = re.sub(r"<\s*/?\s*u\s*/\s*u\s*>", "", s, flags=re.IGNORECASE)
-    # Collapse consecutive <u><u> -> <u> and </u></u> -> </u>
     s = re.sub(r"(?:<u\b[^>]*>\s*){2,}", "<u>", s, flags=re.IGNORECASE)
     s = re.sub(r"(?:\s*</u\s*>){2,}", "</u>", s, flags=re.IGNORECASE)
-    # Remove any stray tag attributes like <u class="...">
     s = re.sub(r"<u\b[^>]*>", "<u>", s, flags=re.IGNORECASE)
     s = re.sub(r"</u\s*>", "</u>", s, flags=re.IGNORECASE)
 
-    # Balance unclosed/extra tags line-by-line so one bad line can't poison the rest
     fixed_lines = []
     for line in s.splitlines():
         opens = len(_ANY_U_OPEN_RE.findall(line))
@@ -157,7 +151,6 @@ def _sanitize_underline_tags(text: str) -> str:
         if opens > closes:
             line = line + ("</u>" * (opens - closes))
         elif closes > opens:
-            # Drop extra closing tags from the right
             diff = closes - opens
             for _ in range(diff):
                 idx = line.lower().rfind("</u>")
@@ -166,9 +159,10 @@ def _sanitize_underline_tags(text: str) -> str:
         fixed_lines.append(line)
     return "\n".join(fixed_lines)
 
+
 def _normalize_markup_for_export(text: str) -> str:
-    """Normalize __underline__ and **bold** tags before DOCX/PDF rendering."""
-    s = str(text or "")
+    """Normalize underline and bold tags before DOCX/PDF rendering."""
+    s = _sanitize_underline_tags(text)
     s = _DOUBLE_UNDER_RE.sub(
         lambda m: f"<u>{m.group(1)}</u>" if len(m.group(1).strip()) <= 40 else m.group(0),
         s,
@@ -612,33 +606,42 @@ Source Content:
     return data
 
 
-def _format_header_lines(data: dict, mode: str, duration: str) -> tuple[str, str]:
-    title = data.get("title", "Educational Document")
+def build_header_lines(data: dict, mode: str, duration: str) -> dict:
+    """Return structured centered header lines matching board/school exam style."""
+    institution = (data.get("institution") or "").strip()
+    term_label = (data.get("term_label") or "").strip()
     set_label = (data.get("set_label") or "").strip()
+    subject = (data.get("subject") or data.get("title") or "Subject").strip()
+    grade = (data.get("grade") or "").strip()
+    difficulty = (data.get("difficulty") or "").strip()
+    total_marks = compute_total_marks(data)
+
+    exam_line = term_label
     if set_label:
-        title = f"{title} ({set_label})"
-
+        exam_line = f"{exam_line} ({set_label})" if exam_line else set_label
     if mode == "answer_key":
-        heading = f"{title} — ANSWER KEY"
+        exam_line = f"{exam_line} — Answer Key" if exam_line else "Answer Key"
     elif mode == "workbook":
-        heading = f"{title} — STUDENT WORKBOOK"
-    else:
-        heading = title
+        exam_line = f"{exam_line} — Student Workbook" if exam_line else "Student Workbook"
 
-    parts = []
-    if (data.get("institution") or "").strip():
-        parts.append(data["institution"].strip())
-    if (data.get("term_label") or "").strip():
-        parts.append(data["term_label"].strip())
-    parts.append(f"Subject: {data.get('subject', '')}")
-    parts.append(f"Grade: {data.get('grade', '')}")
-    if (data.get("difficulty") or "").strip():
-        parts.append(f"Level: {data['difficulty'].strip()}")
+    subject_line = f"Subject: {subject}"
+    if grade:
+        subject_line = f"{subject_line}  ·  Grade: {grade}"
+
+    meta_parts = []
     if mode == "paper":
-        parts.append(f"Time: {duration}")
-        parts.append(f"Total Marks: {compute_total_marks(data)}")
+        meta_parts.append(f"Total Marks: {total_marks}")
+        if duration:
+            meta_parts.append(f"Time: {duration}")
+    elif difficulty:
+        meta_parts.append(f"Level: {difficulty}")
 
-    return heading, "  |  ".join(p for p in parts if p)
+    return {
+        "institution": institution,
+        "exam_line": exam_line,
+        "subject_line": subject_line,
+        "meta_line": "  ·  ".join(meta_parts),
+    }
 
 
 def _add_docx_runs_with_underline(
@@ -648,7 +651,7 @@ def _add_docx_runs_with_underline(
     italic: bool = False,
     font_size: float | None = None,
 ) -> None:
-    """Append text to a DOCX paragraph, rendering <u>...</u> and **...** runs cleanly."""
+    """Append text to a DOCX paragraph, rendering underlines and bold runs cleanly."""
     normalized = _normalize_markup_for_export(text)
     pos = 0
     for match in _UNDERLINE_RE.finditer(normalized):
@@ -737,14 +740,38 @@ def build_docx_bytes(data: dict, mode: str = "paper", duration: str = "60 Mins")
         section.left_margin = Inches(0.75)
         section.right_margin = Inches(0.75)
 
-    heading_text, meta_text = _format_header_lines(data, mode, duration)
+    hdr = build_header_lines(data, mode, duration)
 
-    h = doc.add_heading(heading_text, level=1)
-    h.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    if hdr["institution"]:
+        p_inst = doc.add_paragraph()
+        p_inst.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        r_inst = p_inst.add_run(hdr["institution"])
+        r_inst.bold = True
+        r_inst.font.size = Pt(16)
+        p_inst.paragraph_format.space_after = Pt(2)
 
-    meta_p = doc.add_paragraph()
-    meta_p.alignment = WD_ALIGN_PARAGRAPH.CENTER
-    meta_p.add_run(meta_text).bold = True
+    if hdr["exam_line"]:
+        p_exam = doc.add_paragraph()
+        p_exam.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        r_exam = p_exam.add_run(hdr["exam_line"])
+        r_exam.bold = True
+        r_exam.font.size = Pt(12.5)
+        p_exam.paragraph_format.space_after = Pt(2)
+
+    p_subj = doc.add_paragraph()
+    p_subj.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    r_subj = p_subj.add_run(hdr["subject_line"])
+    r_subj.bold = True
+    r_subj.font.size = Pt(11)
+    p_subj.paragraph_format.space_after = Pt(2)
+
+    if hdr["meta_line"]:
+        p_meta = doc.add_paragraph()
+        p_meta.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        r_meta = p_meta.add_run(hdr["meta_line"])
+        r_meta.bold = True
+        r_meta.font.size = Pt(10.5)
+        p_meta.paragraph_format.space_after = Pt(8)
 
     if mode in ("paper", "workbook"):
         doc.add_paragraph(
@@ -820,8 +847,9 @@ def build_docx_bytes(data: dict, mode: str = "paper", duration: str = "60 Mins")
 
 
 def _esc_pdf_with_underline(text: str) -> str:
-    """Escape HTML for ReportLab while keeping <u>...</u> and **...** formatting intact."""
-    normalized = _normalize_markup_for_export(text)
+    """Escape HTML for ReportLab while keeping underlines and bold formatting intact."""
+    normalized = _sanitize_underline_tags(text)
+    normalized = _normalize_markup_for_export(normalized)
     normalized = _MARKDOWN_BOLD_RE.sub(lambda m: f"<b>{m.group(1)}</b>", normalized)
     parts: list[str] = []
     pos = 0
@@ -857,20 +885,41 @@ def build_pdf_bytes(data: dict, mode: str = "paper", duration: str = "60 Mins") 
     )
 
     styles = getSampleStyleSheet()
-    title_style = ParagraphStyle(
-        "DocTitle",
+    inst_style = ParagraphStyle(
+        "InstitutionTitle",
         parent=styles["Title"],
-        fontSize=17,
-        spaceAfter=6,
+        fontSize=16.5,
+        leading=21,
+        spaceAfter=2,
+        alignment=1,
         textColor=colors.HexColor("#1a365d"),
+    )
+    exam_style = ParagraphStyle(
+        "ExamLine",
+        parent=styles["Normal"],
+        fontSize=12,
+        leading=16,
+        spaceAfter=2,
+        alignment=1,
+        textColor=colors.HexColor("#1a202c"),
+    )
+    subj_style = ParagraphStyle(
+        "SubjectLine",
+        parent=styles["Normal"],
+        fontSize=10.5,
+        leading=14,
+        spaceAfter=2,
+        alignment=1,
+        textColor=colors.HexColor("#2d3748"),
     )
     meta_style = ParagraphStyle(
         "Meta",
         parent=styles["Normal"],
-        fontSize=9,
+        fontSize=9.5,
+        leading=14,
         alignment=1,
         spaceAfter=10,
-        textColor=colors.HexColor("#4a5568"),
+        textColor=colors.HexColor("#2d3748"),
     )
     sec_style = ParagraphStyle(
         "SectionHeader",
@@ -905,10 +954,15 @@ def build_pdf_bytes(data: dict, mode: str = "paper", duration: str = "60 Mins") 
     )
 
     story = []
-    heading_text, meta_text = _format_header_lines(data, mode, duration)
+    hdr = build_header_lines(data, mode, duration)
 
-    story.append(Paragraph(_esc_pdf_with_underline(heading_text), title_style))
-    story.append(Paragraph(_esc_pdf_with_underline(meta_text), meta_style))
+    if hdr["institution"]:
+        story.append(Paragraph(f"<b>{_esc_pdf_with_underline(hdr['institution'])}</b>", inst_style))
+    if hdr["exam_line"]:
+        story.append(Paragraph(f"<b>{_esc_pdf_with_underline(hdr['exam_line'])}</b>", exam_style))
+    story.append(Paragraph(f"<b>{_esc_pdf_with_underline(hdr['subject_line'])}</b>", subj_style))
+    if hdr["meta_line"]:
+        story.append(Paragraph(f"<b>{_esc_pdf_with_underline(hdr['meta_line'])}</b>", meta_style))
 
     if mode in ("paper", "workbook"):
         info_table = Table(
