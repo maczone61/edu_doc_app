@@ -98,7 +98,6 @@ Source Content:
 
     response = client.models.generate_content(
         model="gemini-3.5-flash-lite",
-```[span_1](start_span)[span_1](end_span)
 
         contents=prompt,
         config=types.GenerateContentConfig(
