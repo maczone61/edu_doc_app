@@ -4,6 +4,8 @@ import os
 import re
 import time
 from docx import Document
+from docx.oxml import OxmlElement
+from docx.oxml.ns import qn
 from docx.shared import Pt, Inches
 from docx.enum.text import WD_ALIGN_PARAGRAPH
 from google import genai
@@ -46,7 +48,11 @@ WRITING_TASK_TYPES = [
     "Composition / Essay writing",
 ]
 
-_UNDERLINE_RE = re.compile(r"<u>(.*?)</u>", re.DOTALL | re.IGNORECASE)
+_UNDERLINE_RE = re.compile(r"<u>([^<]+?)</u>", re.DOTALL | re.IGNORECASE)
+_MARKDOWN_BOLD_RE = re.compile(r"\*\*(.+?)\*\*", re.DOTALL)
+_DOUBLE_UNDER_RE = re.compile(r"(?<!_)__(?!_)(.+?)(?<!_)__(?!_)", re.DOTALL)
+_QUOTED_WORD_RE = re.compile(r"""(?:['"])([A-Za-z][A-Za-z'-]{0,30})(?:['"])""")
+_STAR_WORD_RE = re.compile(r"(?<!\*)\*([A-Za-z][A-Za-z'-]{0,30})\*(?!\*)")
 
 
 def parse_marks_list(raw: str, count: int, default: int = 12) -> list[int]:
@@ -100,37 +106,108 @@ def compute_total_marks(data: dict) -> int:
     return total
 
 
+def _normalize_markup_for_export(text: str) -> str:
+    """Normalize __underline__ and **bold** tags before DOCX/PDF rendering."""
+    s = str(text or "")
+    s = _DOUBLE_UNDER_RE.sub(
+        lambda m: f"<u>{m.group(1)}</u>" if len(m.group(1).strip()) <= 40 else m.group(0),
+        s,
+    )
+    return s
+
+
+def _repair_parts_of_speech_underlines(item: dict) -> dict:
+    """Ensure target words in parts-of-speech / underline questions are wrapped in <u>...</u>."""
+    label_blob = " ".join(
+        str(item.get(k, "")) for k in ("type", "label", "question", "answer")
+    ).lower()
+    if "part" not in label_blob and "speech" not in label_blob and "underline" not in label_blob:
+        return item
+
+    q_text = str(item.get("question", ""))
+    if "<u>" in q_text.lower():
+        return item
+
+    ans_text = str(item.get("answer", ""))
+    targets = re.findall(
+        r"(?:[-–—:]\s*|\b(?:is|are)\s+(?:an?\s+)?(?:noun|pronoun|verb|adjective|adverb|preposition|conjunction|interjection)\s*[-–—:]\s*)([A-Za-z][A-Za-z'-]{0,30})",
+        ans_text,
+        flags=re.IGNORECASE,
+    )
+
+    lines = q_text.splitlines()
+    repaired_lines = []
+    for line in lines:
+        new_line = line
+        new_line = _STAR_WORD_RE.sub(r"<u>\1</u>", new_line)
+        if "<u>" not in new_line.lower():
+            new_line = _QUOTED_WORD_RE.sub(r"<u>\1</u>", new_line)
+
+        if "<u>" not in new_line.lower() and targets:
+            for t in targets:
+                pat = re.compile(rf"(?<!\w)({re.escape(t)})(?!\w)", re.IGNORECASE)
+                if pat.search(new_line):
+                    new_line = pat.sub(r"<u>\1</u>", new_line, count=1)
+                    break
+
+        repaired_lines.append(new_line)
+
+    item["question"] = "\n".join(repaired_lines)
+    return item
+
+
+def _set_docx_table_borders(table, color: str = "4A5568", sz: str = "6") -> None:
+    """Force visible borders on every cell for Word, LibreOffice, and mobile viewers."""
+    tblPr = table._tbl.tblPr
+    borders = OxmlElement("w:tblBorders")
+    for edge in ("top", "left", "bottom", "right", "insideH", "insideV"):
+        el = OxmlElement(f"w:{edge}")
+        el.set(qn("w:val"), "single")
+        el.set(qn("w:sz"), sz)
+        el.set(qn("w:space"), "0")
+        el.set(qn("w:color"), color)
+        borders.append(el)
+    tblPr.append(borders)
+
+
 def _normalize_substitution_table(item: dict) -> dict | None:
-    """Return {'headers': [...], 'rows': [[...], ...]} if present or parsable from pipes."""
+    """Return a clean 3-column (or N-column) grid with header + rows, stripping pipe text."""
     raw_tbl = item.get("substitution_table")
+    headers, rows = [], []
+
     if isinstance(raw_tbl, dict):
-        headers = [str(h).strip() for h in (raw_tbl.get("headers") or []) if str(h).strip()]
+        headers = [str(h).strip() for h in (raw_tbl.get("headers") or [])]
         rows = [
             [str(c).strip() for c in r]
             for r in (raw_tbl.get("rows") or [])
             if isinstance(r, list) and any(str(c).strip() for c in r)
         ]
-        if headers and rows:
-            col_count = len(headers)
-            norm_rows = [
-                (r + [""] * col_count)[:col_count] for r in rows
-            ]
-            return {"headers": headers, "rows": norm_rows}
+    elif isinstance(raw_tbl, list) and raw_tbl:
+        grid = [[str(c).strip() for c in r] for r in raw_tbl if isinstance(r, list)]
+        if len(grid) >= 2:
+            headers, rows = grid[0], grid[1:]
 
-    # Fallback: detect pipe-delimited table lines inside `question`
-    q_lines = [ln.strip() for ln in str(item.get("question", "")).splitlines() if "|" in ln]
-    parsed_rows = []
-    for ln in q_lines:
-        cells = [c.strip() for c in ln.strip("|").split("|")]
-        if len(cells) >= 2 and not all(set(c) <= set("-: ") for c in cells):
-            parsed_rows.append(cells)
-    if len(parsed_rows) >= 2:
-        col_count = max(len(r) for r in parsed_rows)
-        headers = (parsed_rows[0] + [""] * col_count)[:col_count]
-        rows = [(r + [""] * col_count)[:col_count] for r in parsed_rows[1:]]
-        return {"headers": headers, "rows": rows}
+    if not headers or not rows:
+        q_lines = [ln.strip() for ln in str(item.get("question", "")).splitlines() if "|" in ln]
+        parsed = []
+        for ln in q_lines:
+            cells = [c.strip() for c in ln.strip("|").split("|")]
+            if len(cells) >= 2 and not all(set(c) <= set("-: ") for c in cells):
+                parsed.append(cells)
+        if len(parsed) >= 2:
+            headers, rows = parsed[0], parsed[1:]
 
-    return None
+    if not headers or not rows:
+        return None
+
+    col_count = max(3, len(headers), max(len(r) for r in rows))
+    headers = (headers + [f"Column {i + 1}" for i in range(col_count)])[:col_count]
+    norm_rows = [(r + [""] * col_count)[:col_count] for r in rows]
+
+    while len(norm_rows) < 6:
+        norm_rows.append([""] * col_count)
+
+    return {"headers": headers, "rows": norm_rows}
 
 
 def _call_gemini_json(client: genai.Client, prompt: str, temperature: float = 0.35) -> dict:
@@ -252,7 +329,8 @@ Formatting Rules:
 - Generate EXACTLY {expected_count} items in `items`.
 - Match `sub_items`, `marks_per_sub`, and `marks = sub_items * marks_per_sub` to the spec above.
 - For UNDERLINED words/phrases (e.g., parts of speech, modifiers, error correction, tag-question targets), ALWAYS wrap ONLY the target words in `<u>like this</u>` inside `question` and `answer` (never use markdown asterisks for underlining).
-- For SUBSTITUTION TABLE questions, set `"type": "substitution_table"` and populate `"substitution_table": {{"headers": ["A", "B", "C"], "rows": [["...", "...", "..."]]}}` with enough rows/columns to form the required sentences, and keep `question` as the short instruction (do NOT put pipe tables inside `question`).
+- For **parts of speech** items, EVERY single sub-item (a)–(e) MUST contain `<u>target word</u>`—never leave a target word un-tagged or in `**bold**`. Example: `(a) The <u>swift</u> river flows past the town.`
+- For **substitution tables**, set `"type": "substitution_table"` and populate `"substitution_table"` with **3 columns** (`Column A / Subject`, `Column B / Verb`, `Column C / Object & Extension`) and **6–7 rows** (1 header + 5 sentence rows + 1 extension row), and keep `question` as the short instruction (do NOT put pipe tables inside `question`).
 - Follow any per-question client instruction strictly. Use clear British/international classroom English.
 
 Source Content:
@@ -273,8 +351,10 @@ Source Content:
             item["sub_items"] = sub_n
             item["marks_per_sub"] = sub_m
             item["marks"] = sub_n * sub_m
+            item.setdefault("label", spec.get("label", ""))
         else:
             item["marks"] = int(item.get("marks") or section_spec.get("marks_per_item", 1))
+        _repair_parts_of_speech_underlines(item)
 
     sec_data["items"] = items
     return sec_data
@@ -324,6 +404,7 @@ def generate_structured_content(
             items = sec.get("items", [])
             for i_item, item in enumerate(items):
                 item["number"] = current_num + i_item
+                _repair_parts_of_speech_underlines(item)
             merged_sections.append(sec)
             current_num += len(items) or int(spec.get("num_items", 1))
 
@@ -412,6 +493,9 @@ Source Content:
     data.setdefault("subject", subject)
     data.setdefault("grade", grade)
     data.setdefault("difficulty", difficulty)
+    for sec in data.get("sections", []):
+        for item in sec.get("items", []):
+            _repair_parts_of_speech_underlines(item)
     return data
 
 
@@ -451,48 +535,80 @@ def _add_docx_runs_with_underline(
     italic: bool = False,
     font_size: float | None = None,
 ) -> None:
-    """Append text to a DOCX paragraph, rendering <u>...</u> segments as real underlines."""
-    text = str(text or "")
+    """Append text to a DOCX paragraph, rendering <u>...</u> and **...** runs cleanly."""
+    normalized = _normalize_markup_for_export(text)
     pos = 0
-    for match in _UNDERLINE_RE.finditer(text):
+    for match in _UNDERLINE_RE.finditer(normalized):
         if match.start() > pos:
-            plain = text[pos : match.start()]
-            r = paragraph.add_run(plain)
+            plain = normalized[pos : match.start()]
+            _add_docx_bold_runs(
+                paragraph, plain, bold=bold, italic=italic, underline=False, font_size=font_size
+            )
+        underlined = match.group(1)
+        _add_docx_bold_runs(
+            paragraph, underlined, bold=bold, italic=italic, underline=True, font_size=font_size
+        )
+        pos = match.end()
+
+    if pos < len(normalized):
+        _add_docx_bold_runs(
+            paragraph, normalized[pos:], bold=bold, italic=italic, underline=False, font_size=font_size
+        )
+
+
+def _add_docx_bold_runs(
+    paragraph,
+    text: str,
+    bold: bool = False,
+    italic: bool = False,
+    underline: bool = False,
+    font_size: float | None = None,
+) -> None:
+    pos = 0
+    for match in _MARKDOWN_BOLD_RE.finditer(text):
+        if match.start() > pos:
+            r = paragraph.add_run(text[pos : match.start()])
             r.bold = bold
             r.italic = italic
+            r.underline = underline
             if font_size:
                 r.font.size = Pt(font_size)
-        underlined = match.group(1)
-        r_u = paragraph.add_run(underlined)
-        r_u.underline = True
-        r_u.bold = bold
-        r_u.italic = italic
+        r_b = paragraph.add_run(match.group(1))
+        r_b.bold = True
+        r_b.italic = italic
+        r_b.underline = underline
         if font_size:
-            r_u.font.size = Pt(font_size)
+            r_b.font.size = Pt(font_size)
         pos = match.end()
 
     if pos < len(text):
         r = paragraph.add_run(text[pos:])
         r.bold = bold
         r.italic = italic
+        r.underline = underline
         if font_size:
             r.font.size = Pt(font_size)
 
 
 def _add_docx_substitution_table(doc: Document, table_spec: dict) -> None:
-    """Render a real Word table for substitution table questions."""
+    """Render a real Word table with explicit borders for substitution table questions."""
     headers = table_spec["headers"]
     rows = table_spec["rows"]
     tbl = doc.add_table(rows=1 + len(rows), cols=len(headers))
-    tbl.style = "Table Grid"
+    tbl.autofit = False
+    _set_docx_table_borders(tbl)
 
     for c_idx, h_text in enumerate(headers):
         cell_p = tbl.cell(0, c_idx).paragraphs[0]
-        _add_docx_runs_with_underline(cell_p, h_text, bold=True, font_size=10)
+        cell_p.paragraph_format.space_before = Pt(2)
+        cell_p.paragraph_format.space_after = Pt(2)
+        _add_docx_runs_with_underline(cell_p, h_text, bold=True, font_size=9.5)
 
     for r_idx, row in enumerate(rows):
         for c_idx, val in enumerate(row):
             cell_p = tbl.cell(r_idx + 1, c_idx).paragraphs[0]
+            cell_p.paragraph_format.space_before = Pt(2)
+            cell_p.paragraph_format.space_after = Pt(2)
             _add_docx_runs_with_underline(cell_p, val, font_size=9.5)
 
     doc.add_paragraph()
@@ -536,6 +652,7 @@ def build_docx_bytes(data: dict, mode: str = "paper", duration: str = "60 Mins")
             _add_docx_runs_with_underline(p_inst, sec["section_instructions"], italic=True)
 
         for item in sec.get("items", []):
+            _repair_parts_of_speech_underlines(item)
             num = item.get("number", "")
             marks = item.get("marks", 1)
             sub_tbl = _normalize_substitution_table(item)
@@ -587,21 +704,25 @@ def build_docx_bytes(data: dict, mode: str = "paper", duration: str = "60 Mins")
 
 
 def _esc_pdf_with_underline(text: str) -> str:
-    """Escape HTML for ReportLab while keeping <u>...</u> underlines intact."""
-    text = str(text or "")
+    """Escape HTML for ReportLab while keeping <u>...</u> and **...** formatting intact."""
+    normalized = _normalize_markup_for_export(text)
+    normalized = _MARKDOWN_BOLD_RE.sub(lambda m: f"<b>{m.group(1)}</b>", normalized)
     parts: list[str] = []
     pos = 0
-    for match in _UNDERLINE_RE.finditer(text):
+    for match in _UNDERLINE_RE.finditer(normalized):
         if match.start() > pos:
-            chunk = text[pos : match.start()]
+            chunk = normalized[pos : match.start()]
             chunk = chunk.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+            chunk = chunk.replace("&lt;b&gt;", "<b>").replace("&lt;/b&gt;", "</b>")
             parts.append(chunk)
         inner = match.group(1).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+        inner = inner.replace("&lt;b&gt;", "<b>").replace("&lt;/b&gt;", "</b>")
         parts.append(f"<u>{inner}</u>")
         pos = match.end()
 
-    if pos < len(text):
-        tail = text[pos:].replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    if pos < len(normalized):
+        tail = normalized[pos:].replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+        tail = tail.replace("&lt;b&gt;", "<b>").replace("&lt;/b&gt;", "</b>")
         parts.append(tail)
 
     return "".join(parts).replace("\n", "<br/>")
@@ -715,6 +836,7 @@ def build_pdf_bytes(data: dict, mode: str = "paper", duration: str = "60 Mins") 
             story.append(Spacer(1, 4))
 
         for item in sec.get("items", []):
+            _repair_parts_of_speech_underlines(item)
             num = item.get("number", "")
             marks = item.get("marks", 1)
             sub_tbl = _normalize_substitution_table(item)
