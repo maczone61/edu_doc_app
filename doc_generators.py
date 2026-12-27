@@ -132,6 +132,39 @@ def _is_writing_item(item: dict) -> bool:
 def _strip_underlines(text: str) -> str:
     return _HTML_UNDERLINE_STRIP_RE.sub("", str(text or ""))
 
+_MALFORMED_U_TAG_RE = re.compile(r"</?u\s*/?>", re.IGNORECASE)
+_ANY_U_OPEN_RE = re.compile(r"<u\b[^>]*>", re.IGNORECASE)
+_ANY_U_CLOSE_RE = re.compile(r"</u\s*>", re.IGNORECASE)
+
+
+def _sanitize_underline_tags(text: str) -> str:
+    """Repair broken/nested <u> tags (like <u/u> or double <u>) before export."""
+    s = str(text or "")
+    # Collapse obviously broken self-closing/slash-only tags
+    s = re.sub(r"<\s*/?\s*u\s*/\s*u\s*>", "", s, flags=re.IGNORECASE)
+    # Collapse consecutive <u><u> -> <u> and </u></u> -> </u>
+    s = re.sub(r"(?:<u\b[^>]*>\s*){2,}", "<u>", s, flags=re.IGNORECASE)
+    s = re.sub(r"(?:\s*</u\s*>){2,}", "</u>", s, flags=re.IGNORECASE)
+    # Remove any stray tag attributes like <u class="...">
+    s = re.sub(r"<u\b[^>]*>", "<u>", s, flags=re.IGNORECASE)
+    s = re.sub(r"</u\s*>", "</u>", s, flags=re.IGNORECASE)
+
+    # Balance unclosed/extra tags line-by-line so one bad line can't poison the rest
+    fixed_lines = []
+    for line in s.splitlines():
+        opens = len(_ANY_U_OPEN_RE.findall(line))
+        closes = len(_ANY_U_CLOSE_RE.findall(line))
+        if opens > closes:
+            line = line + ("</u>" * (opens - closes))
+        elif closes > opens:
+            # Drop extra closing tags from the right
+            diff = closes - opens
+            for _ in range(diff):
+                idx = line.lower().rfind("</u>")
+                if idx != -1:
+                    line = line[:idx] + line[idx + 4 :]
+        fixed_lines.append(line)
+    return "\n".join(fixed_lines)
 
 def _normalize_markup_for_export(text: str) -> str:
     """Normalize __underline__ and **bold** tags before DOCX/PDF rendering."""
