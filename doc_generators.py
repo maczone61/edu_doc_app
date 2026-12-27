@@ -26,10 +26,31 @@ def extract_text_from_upload(uploaded_file) -> str:
     filename = uploaded_file.name.lower()
     if filename.endswith(".txt"):
         return uploaded_file.read().decode("utf-8", errors="ignore")
-    elif filename.endswith(".docx"):
+    if filename.endswith(".docx"):
         doc = Document(uploaded_file)
         return "\n".join(p.text for p in doc.paragraphs if p.text.strip())
     raise ValueError("Unsupported file type. Please upload a .txt or .docx file.")
+
+
+def _parse_json_safely(text: str) -> dict:
+    """Parse JSON from model output even if wrapped in fences or extra text."""
+    cleaned = text.strip()
+    cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", cleaned, flags=re.IGNORECASE).strip()
+    try:
+        return json.loads(cleaned)
+    except json.JSONDecodeError:
+        match = re.search(r"\{.*\}", cleaned, flags=re.DOTALL)
+        if not match:
+            raise
+        return json.loads(match.group(0))
+
+
+def compute_total_marks(data: dict) -> int:
+    return sum(
+        int(item.get("marks", 1) or 1)
+        for sec in data.get("sections", [])
+        for item in sec.get("items", [])
+    )
 
 
 def generate_structured_content(
@@ -39,31 +60,46 @@ def generate_structured_content(
     subject: str,
     grade: str,
     num_questions: int = 10,
+    institution: str = "",
+    term_label: str = "",
+    set_label: str = "",
+    difficulty: str = "Standard",
+    custom_instructions: str = "",
 ) -> dict:
     """Use Gemini to organize raw educational text into structured JSON."""
     api_key = os.getenv("GEMINI_API_KEY")
     if not api_key:
         raise ValueError(
-            "GEMINI_API_KEY is not set. Add it to your .env file or the app sidebar."
+            "GEMINI_API_KEY is not set. Add it to Streamlit Secrets or the app sidebar."
         )
 
     client = genai.Client(api_key=api_key)
 
+    extra_notes = custom_instructions.strip() or "None"
     prompt = f"""
-You are an expert curriculum designer and exam formatter.
+You are an expert curriculum designer and exam formatter serving schools, coaching centers, and private tutors.
 Convert the following educational content into a structured JSON object for: {doc_type}.
 
 Metadata:
+- Institution/School: {institution or "Not specified"}
+- Term/Exam: {term_label or "Not specified"}
+- Set/Version: {set_label or "Not specified"}
 - Title: {title}
 - Subject: {subject}
 - Grade/Level: {grade}
+- Difficulty: {difficulty}
 - Target number of questions/exercises: {num_questions}
+- Custom Instructions from Client: {extra_notes}
 
 Return ONLY valid JSON matching this exact schema (no markdown fences):
 {{
+  "institution": "{institution}",
+  "term_label": "{term_label}",
+  "set_label": "{set_label}",
   "title": "{title}",
   "subject": "{subject}",
   "grade": "{grade}",
+  "difficulty": "{difficulty}",
   "instructions": "Clear instructions for students",
   "sections": [
     {{
@@ -86,6 +122,8 @@ Return ONLY valid JSON matching this exact schema (no markdown fences):
 }}
 
 Guidelines:
+- Honor Custom Instructions from Client and Difficulty strictly.
+- If Set/Version is provided (e.g., Set B), vary phrasing and distractors while staying faithful to the source text.
 - If doc_type is "MCQ Generator", make all items type "mcq" with 4 options (A, B, C, D).
 - If doc_type is "Grammar Worksheet", include fill_in_blank, sentence correction, or grammar_exercise items.
 - If doc_type is "Question Paper", mix Section A (MCQs) and Section B (Short Answer questions).
@@ -98,64 +136,82 @@ Source Content:
 
     response = client.models.generate_content(
         model="gemini-3.5-flash-lite",
-
         contents=prompt,
         config=types.GenerateContentConfig(
             response_mime_type="application/json",
-            temperature=0.3,
+            temperature=0.35,
         ),
     )
 
-    text = response.text.strip()
-    text = re.sub(r"^```json\s*|\s*```$", "", text)
-    return json.loads(text)
+    data = _parse_json_safely(response.text or "")
+    data.setdefault("institution", institution)
+    data.setdefault("term_label", term_label)
+    data.setdefault("set_label", set_label)
+    data.setdefault("title", title)
+    data.setdefault("subject", subject)
+    data.setdefault("grade", grade)
+    data.setdefault("difficulty", difficulty)
+    return data
+
+
+def _format_header_lines(data: dict, mode: str, duration: str) -> tuple[str, str]:
+    title = data.get("title", "Educational Document")
+    set_label = (data.get("set_label") or "").strip()
+    if set_label:
+        title = f"{title} ({set_label})"
+
+    if mode == "answer_key":
+        heading = f"{title} — ANSWER KEY"
+    elif mode == "workbook":
+        heading = f"{title} — STUDENT WORKBOOK"
+    else:
+        heading = title
+
+    parts = []
+    if (data.get("institution") or "").strip():
+        parts.append(data["institution"].strip())
+    if (data.get("term_label") or "").strip():
+        parts.append(data["term_label"].strip())
+    parts.append(f"Subject: {data.get('subject', '')}")
+    parts.append(f"Grade: {data.get('grade', '')}")
+    if mode == "paper":
+        parts.append(f"Time: {duration}")
+        parts.append(f"Total Marks: {compute_total_marks(data)}")
+
+    return heading, "  |  ".join(p for p in parts if p)
 
 
 def build_docx_bytes(data: dict, mode: str = "paper", duration: str = "60 Mins") -> bytes:
-    """
-    mode: 'paper' (questions only), 'answer_key' (answers only), or 'workbook' (intro + questions + spaces)
-    """
+    """mode: 'paper' (questions only), 'answer_key' (answers only), or 'workbook'."""
     doc = Document()
 
-    # Standard margins
     for section in doc.sections:
         section.top_margin = Inches(0.75)
         section.bottom_margin = Inches(0.75)
         section.left_margin = Inches(0.8)
         section.right_margin = Inches(0.8)
 
-    # Header
-    heading_text = data.get("title", "Educational Document")
-    if mode == "answer_key":
-        heading_text += " — ANSWER KEY"
-    elif mode == "workbook":
-        heading_text += " — STUDENT WORKBOOK"
+    heading_text, meta_text = _format_header_lines(data, mode, duration)
 
     h = doc.add_heading(heading_text, level=1)
     h.alignment = WD_ALIGN_PARAGRAPH.CENTER
 
     meta_p = doc.add_paragraph()
     meta_p.alignment = WD_ALIGN_PARAGRAPH.CENTER
-    total_marks = sum(
-        item.get("marks", 1)
-        for sec in data.get("sections", [])
-        for item in sec.get("items", [])
-    )
-    meta_text = f"Subject: {data.get('subject', '')}  |  Grade: {data.get('grade', '')}"
-    if mode == "paper":
-        meta_text += f"  |  Time: {duration}  |  Total Marks: {total_marks}"
     meta_p.add_run(meta_text).bold = True
 
     if mode in ("paper", "workbook"):
-        doc.add_paragraph("Name: ________________________    Date: ______________    Score: ______")
+        doc.add_paragraph(
+            "Name: ______________________   Roll/ID: ___________   Date: ___________   Score: _____"
+        )
 
-    doc.add_paragraph(f"Instructions: {data.get('instructions', '')}")
+    if data.get("instructions"):
+        doc.add_paragraph(f"Instructions: {data['instructions']}")
 
     if mode == "workbook" and data.get("workbook_intro"):
         doc.add_heading("Lesson Overview", level=2)
         doc.add_paragraph(data["workbook_intro"])
 
-    # Sections & Items
     for sec in data.get("sections", []):
         doc.add_heading(sec.get("section_title", "Section"), level=2)
         if sec.get("section_instructions") and mode != "answer_key":
@@ -176,9 +232,13 @@ def build_docx_bytes(data: dict, mode: str = "paper", duration: str = "60 Mins")
                     opt_p = doc.add_paragraph(opt)
                     opt_p.paragraph_format.left_indent = Inches(0.35)
                 if item.get("type") in ("short_answer", "grammar_exercise") and not item.get("options"):
-                    doc.add_paragraph("Answer: _________________________________________________________________")
+                    doc.add_paragraph(
+                        "Answer: _________________________________________________________________"
+                    )
                     if mode == "workbook":
-                        doc.add_paragraph("________________________________________________________________________")
+                        doc.add_paragraph(
+                            "________________________________________________________________________"
+                        )
             else:
                 ans_p = doc.add_paragraph()
                 ans_p.paragraph_format.left_indent = Inches(0.3)
@@ -217,7 +277,7 @@ def build_pdf_bytes(data: dict, mode: str = "paper", duration: str = "60 Mins") 
     meta_style = ParagraphStyle(
         "Meta",
         parent=styles["Normal"],
-        fontSize=10,
+        fontSize=9.5,
         alignment=1,
         spaceAfter=10,
         textColor=colors.HexColor("#4a5568"),
@@ -228,6 +288,7 @@ def build_pdf_bytes(data: dict, mode: str = "paper", duration: str = "60 Mins") 
         fontSize=13,
         spaceBefore=12,
         spaceAfter=4,
+        keepWithNext=True,
         textColor=colors.HexColor("#2b6cb0"),
     )
     q_style = ParagraphStyle(
@@ -237,6 +298,7 @@ def build_pdf_bytes(data: dict, mode: str = "paper", duration: str = "60 Mins") 
         spaceBefore=6,
         spaceAfter=2,
         leading=14,
+        keepWithNext=True,
     )
     opt_style = ParagraphStyle(
         "Option",
@@ -248,34 +310,20 @@ def build_pdf_bytes(data: dict, mode: str = "paper", duration: str = "60 Mins") 
     )
 
     story = []
-
-    heading_text = data.get("title", "Educational Document")
-    if mode == "answer_key":
-        heading_text += " — ANSWER KEY"
-    elif mode == "workbook":
-        heading_text += " — STUDENT WORKBOOK"
-
-    total_marks = sum(
-        item.get("marks", 1)
-        for sec in data.get("sections", [])
-        for item in sec.get("items", [])
-    )
+    heading_text, meta_text = _format_header_lines(data, mode, duration)
 
     story.append(Paragraph(heading_text, title_style))
-    meta_text = f"Subject: {data.get('subject', '')}  |  Grade: {data.get('grade', '')}"
-    if mode == "paper":
-        meta_text += f"  |  Time: {duration}  |  Total Marks: {total_marks}"
     story.append(Paragraph(meta_text, meta_style))
 
     if mode in ("paper", "workbook"):
         info_table = Table(
-            [["Name: ___________________________", "Date: ______________", "Score: ______"]],
-            colWidths=[8.5 * cm, 5 * cm, 3.8 * cm],
+            [["Name: _____________________", "Roll/ID: __________", "Date: _________", "Score: ____"]],
+            colWidths=[6.2 * cm, 4.1 * cm, 3.9 * cm, 3.1 * cm],
         )
         info_table.setStyle(
             TableStyle([
                 ("FONTNAME", (0, 0), (-1, -1), "Helvetica"),
-                ("FONTSIZE", (0, 0), (-1, -1), 9.5),
+                ("FONTSIZE", (0, 0), (-1, -1), 9),
                 ("BOX", (0, 0), (-1, -1), 0.5, colors.grey),
                 ("TOPPADDING", (0, 0), (-1, -1), 6),
                 ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
@@ -308,7 +356,10 @@ def build_pdf_bytes(data: dict, mode: str = "paper", duration: str = "60 Mins") 
             q_text = item.get("question", "")
             if mode != "answer_key":
                 story.append(
-                    Paragraph(f"<b>{num}. {q_text}</b> &nbsp;<i>[{marks} mark{'s' if marks != 1 else ''}]</i>", q_style)
+                    Paragraph(
+                        f"<b>{num}. {q_text}</b> &nbsp;<i>[{marks} mark{'s' if marks != 1 else ''}]</i>",
+                        q_style,
+                    )
                 )
                 for opt in item.get("options", []):
                     story.append(Paragraph(opt, opt_style))
@@ -321,7 +372,10 @@ def build_pdf_bytes(data: dict, mode: str = "paper", duration: str = "60 Mins") 
             else:
                 story.append(Paragraph(f"<b>{num}. {q_text}</b>", q_style))
                 story.append(
-                    Paragraph(f"<font color='#2f855a'><b>Answer:</b> {item.get('answer', '')}</font>", opt_style)
+                    Paragraph(
+                        f"<font color='#2f855a'><b>Answer:</b> {item.get('answer', '')}</font>",
+                        opt_style,
+                    )
                 )
                 if item.get("explanation"):
                     story.append(Paragraph(f"<i>Explanation:</i> {item['explanation']}", opt_style))
